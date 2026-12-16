@@ -1,0 +1,18 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "./ui/styles/tokens.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+  --color-canvas: var(--color-bg-canvas);
+  --color-sidebar: var(--color-bg-sidebar);
+  --color-surface: var(--color-bg-surface);
+  --color-elevated: var(--color-bg-elevated);
+  --color-ink: var(--color-text-primary);
+  --color-accent: var(--color-primary);
+  --radius-md: var(--radius-md);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}

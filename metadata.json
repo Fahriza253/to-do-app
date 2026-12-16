@@ -1,0 +1,6 @@
+{
+  "name": "Todo App",
+  "description": "Offline-first personal task manager with groups, lists, steps, due dates, and reminders.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
