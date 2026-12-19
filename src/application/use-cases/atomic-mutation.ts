@@ -1,171 +1,15 @@
-import {
-  canScheduleReminder,
-  err,
-  ok,
-  type Result,
-  type Task,
-} from '../../domain/index.ts';
-import type { AppError } from '../errors.ts';
+import type { Task } from '../../domain/index.ts';
 import type {
-  AppSnapshot,
-  Clock,
+  NotificationPermissionState,
   NotificationScheduler,
-  Repository,
-  RepositoryDelta,
+  ReminderEffects,
 } from '../ports/index.ts';
 
 /**
- * Shared atomic mutation executor & post-commit notification coordinator.
- * All application writes execute their read-validate-mutate cycle synchronously inside
- * Repository.atomicTransform, and trigger async NotificationScheduler effects only
- * after transaction commit succeeds.
+ * Post-commit notification coordinator for Repository.execute() results.
+ * Consumes plain serializable ReminderEffects returned by write commands.
+ * Ref: docs/adr/0001-command-based-repository-seam.md
  */
-
-export interface AtomicMutationContext {
-  readonly snapshot: AppSnapshot;
-  readonly now: string;
-}
-
-export type AtomicResultDecision<TCommitted, TFinal = TCommitted> =
-  | { readonly ok: false; readonly error: AppError }
-  | {
-      readonly ok: true;
-      readonly value: TFinal;
-      readonly delta?: RepositoryDelta;
-      readonly postCommit?: undefined;
-    }
-  | {
-      readonly ok: true;
-      readonly value: TCommitted;
-      readonly delta?: RepositoryDelta;
-      readonly postCommit: (committed: TCommitted) => Promise<TFinal>;
-    };
-
-export interface AtomicValueDecision<TResult> {
-  readonly delta?: RepositoryDelta;
-  readonly result: TResult;
-  readonly postCommit?: (result: TResult) => Promise<void>;
-}
-
-type InternalResultPayload<TCommitted, TFinal> =
-  | { readonly ok: false; readonly error: AppError }
-  | {
-      readonly ok: true;
-      readonly value: TCommitted | TFinal;
-      readonly postCommit?: (committed: TCommitted) => Promise<TFinal>;
-    };
-
-export function runAtomicResult<TCommitted, TFinal = TCommitted>(
-  deps: {
-    readonly repository: Repository;
-    readonly clock: Clock;
-  },
-  plan: (ctx: AtomicMutationContext) => AtomicResultDecision<TCommitted, TFinal>,
-): Promise<Result<TFinal, AppError>>;
-export function runAtomicResult<TCommitted, TFinal = TCommitted>(
-  deps: {
-    readonly repository: Repository;
-  },
-  plan: (ctx: { readonly snapshot: AppSnapshot }) => AtomicResultDecision<TCommitted, TFinal>,
-): Promise<Result<TFinal, AppError>>;
-export async function runAtomicResult<TCommitted, TFinal = TCommitted>(
-  deps: {
-    readonly repository: Repository;
-    readonly clock?: Clock;
-  },
-  plan: (ctx: AtomicMutationContext) => AtomicResultDecision<TCommitted, TFinal>,
-): Promise<Result<TFinal, AppError>> {
-  const payload = await deps.repository.atomicTransform<
-    InternalResultPayload<TCommitted, TFinal>
-  >((snapshot) => {
-    const decision = plan({
-      snapshot,
-      now: deps.clock ? deps.clock.now() : '',
-    });
-
-    if (!decision.ok) {
-      return {
-        commit: false,
-        result: { ok: false, error: decision.error },
-      };
-    }
-
-    if (decision.delta === undefined) {
-      return {
-        commit: false,
-        result: {
-          ok: true,
-          value: decision.value,
-          postCommit: decision.postCommit,
-        },
-      };
-    }
-
-    return {
-      commit: true,
-      delta: decision.delta,
-      result: {
-        ok: true,
-        value: decision.value,
-        postCommit: decision.postCommit,
-      },
-    };
-  });
-
-  if (!payload.ok) {
-    return err(payload.error);
-  }
-
-  if (payload.postCommit) {
-    const finalValue = await payload.postCommit(payload.value as TCommitted);
-    return ok(finalValue);
-  }
-
-  return ok(payload.value as TFinal);
-}
-
-export async function runAtomicValue<TResult>(
-  deps: {
-    readonly repository: Repository;
-    readonly clock: Clock;
-  },
-  plan: (ctx: AtomicMutationContext) => AtomicValueDecision<TResult>,
-): Promise<TResult> {
-  const payload = await deps.repository.atomicTransform<{
-    readonly result: TResult;
-    readonly postCommit?: (result: TResult) => Promise<void>;
-  }>((snapshot) => {
-    const decision = plan({
-      snapshot,
-      now: deps.clock.now(),
-    });
-
-    if (decision.delta === undefined) {
-      return {
-        commit: false,
-        result: {
-          result: decision.result,
-          postCommit: decision.postCommit,
-        },
-      };
-    }
-
-    return {
-      commit: true,
-      delta: decision.delta,
-      result: {
-        result: decision.result,
-        postCommit: decision.postCommit,
-      },
-    };
-  });
-
-  if (payload.postCommit) {
-    await payload.postCommit(payload.result);
-  }
-
-  return payload.result;
-}
 
 export async function cancelTaskNotifications(
   scheduler: NotificationScheduler,
@@ -175,21 +19,38 @@ export async function cancelTaskNotifications(
   await Promise.all(taskIds.map((taskId) => scheduler.cancel(taskId)));
 }
 
-export async function scheduleTaskRemindersIfGranted(
+/**
+ * Reconciles plain serializable ReminderEffects after a Repository.execute() commit.
+ */
+export async function reconcileReminderEffects(
   scheduler: NotificationScheduler,
-  tasks: readonly Task[],
-  now: string,
-): Promise<void> {
-  const eligible = tasks.filter(
-    (task): task is Task & { readonly reminderAt: string } =>
-      canScheduleReminder(task, now) && task.reminderAt !== null,
-  );
-  if (eligible.length === 0) return;
+  effects: ReminderEffects,
+  options?: { readonly readPermission?: boolean },
+): Promise<NotificationPermissionState | undefined> {
+  if (effects.cancelTaskIds.length > 0) {
+    await cancelTaskNotifications(scheduler, effects.cancelTaskIds);
+  }
 
-  const permission = await scheduler.getPermission();
-  if (permission !== 'granted') return;
-
-  await Promise.all(
-    eligible.map((task) => scheduler.schedule(task.id, task.reminderAt, task.title)),
+  const schedulable = effects.scheduleTasks.filter(
+    (task): task is Task & { readonly reminderAt: string } => task.reminderAt !== null,
   );
+  if (schedulable.length === 0 && !options?.readPermission) {
+    return undefined;
+  }
+
+  let permission = await scheduler.getPermission();
+  if (schedulable.length > 0) {
+    if (effects.requestPermissionOnSchedule && permission === 'default') {
+      permission = await scheduler.requestPermission();
+    }
+    if (permission === 'granted') {
+      await Promise.all(
+        schedulable.map((task) =>
+          scheduler.schedule(task.id, task.reminderAt, task.title),
+        ),
+      );
+    }
+  }
+
+  return permission;
 }

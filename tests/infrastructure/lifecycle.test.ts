@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { executeWriteCommandInSnapshot } from '../../src/application/index.ts';
 import { createAppServices } from '../../src/composition-root.ts';
 import { createDefaultSettings } from '../../src/domain/index.ts';
-import { IndexedDBRepository, WebNotificationScheduler } from '../../src/infrastructure/index.ts';
+import { DexieRepository, WebNotificationScheduler } from '../../src/infrastructure/index.ts';
 
 describe('lifecycle / dispose()', () => {
   afterEach(() => {
@@ -47,12 +48,12 @@ describe('lifecycle / dispose()', () => {
       steps: [],
       settings: createDefaultSettings('en'),
     };
-    vi.spyOn(IndexedDBRepository.prototype, 'getSnapshot').mockResolvedValue(emptySnapshot);
-    vi.spyOn(IndexedDBRepository.prototype, 'getSettings').mockResolvedValue(emptySnapshot.settings);
-    vi.spyOn(IndexedDBRepository.prototype, 'atomicTransform').mockImplementation(
-      async (transform) => transform(emptySnapshot).result,
+    vi.spyOn(DexieRepository.prototype, 'getSnapshot').mockResolvedValue(emptySnapshot);
+    vi.spyOn(DexieRepository.prototype, 'getSettings').mockResolvedValue(emptySnapshot.settings);
+    vi.spyOn(DexieRepository.prototype, 'execute').mockImplementation(
+      async (command) => executeWriteCommandInSnapshot(emptySnapshot, command).result,
     );
-    const repoDisposeSpy = vi.spyOn(IndexedDBRepository.prototype, 'dispose').mockImplementation(() => {});
+    const repoDisposeSpy = vi.spyOn(DexieRepository.prototype, 'dispose').mockImplementation(() => {});
     const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
 
     const services = createAppServices();

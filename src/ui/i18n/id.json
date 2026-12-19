@@ -5,7 +5,10 @@
     "closeSidebar": "Tutup navigasi",
     "back": "Kembali",
     "close": "Tutup",
-    "cancel": "Batal"
+    "cancel": "Batal",
+    "storageUnavailableTitle": "Data lokal tidak dapat diakses",
+    "storageUnavailableBody": "Browser menolak akses ke basis data lokal aplikasi ini. Periksa izin penyimpanan situs ini atau buka aplikasi di jendela browser biasa, lalu coba lagi. Jangan hapus data situs; tugas Anda disimpan secara lokal.",
+    "retry": "Coba lagi"
   },
   "nav": {
     "tasks": "Tugas",

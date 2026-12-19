@@ -1,14 +1,12 @@
 import {
-  appendPosition,
-  applyStepCompletion,
   err,
+  ok,
   validateStepTitle,
   type Result,
   type Step,
 } from '../../../domain/index.ts';
 import type { AppError } from '../../errors.ts';
 import type { Clock, IdGenerator, Repository } from '../../ports/index.ts';
-import { runAtomicResult } from '../atomic-mutation.ts';
 
 /**
  * Step CRUD and completion use cases.
@@ -28,32 +26,14 @@ export async function createStep(
     return err({ code: validTitle.error });
   }
 
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const parentTask = snapshot.tasks.find((t) => t.id === input.taskId);
-    if (!parentTask || parentTask.deletedAt !== null) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const siblingPositions = snapshot.steps
-      .filter((s) => s.taskId === input.taskId)
-      .map((s) => s.position);
-
-    const step: Step = {
-      id: deps.idGenerator.nextId(),
-      taskId: input.taskId,
-      title: validTitle.value,
-      isCompleted: false,
-      position: appendPosition(siblingPositions),
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    return {
-      ok: true,
-      value: step,
-      delta: { steps: [step] },
-    };
+  const res = await deps.repository.execute({
+    type: 'step.create',
+    id: deps.idGenerator.nextId(),
+    taskId: input.taskId,
+    title: validTitle.value,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export async function updateStepTitle(
@@ -68,24 +48,13 @@ export async function updateStepTitle(
     return err({ code: validTitle.error });
   }
 
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const existing = snapshot.steps.find((s) => s.id === input.stepId);
-    if (!existing) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const updated: Step = {
-      ...existing,
-      title: validTitle.value,
-      updatedAt: now,
-    };
-
-    return {
-      ok: true,
-      value: updated,
-      delta: { steps: [updated] },
-    };
+  const res = await deps.repository.execute({
+    type: 'step.updateTitle',
+    stepId: input.stepId,
+    title: validTitle.value,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export async function toggleStepCompletion(
@@ -95,22 +64,14 @@ export async function toggleStepCompletion(
   },
   input: { readonly stepId: string; readonly isCompleted?: boolean },
 ): Promise<Result<Step, AppError>> {
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const existing = snapshot.steps.find((s) => s.id === input.stepId);
-    if (!existing) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const target = input.isCompleted ?? !existing.isCompleted;
-    const updated = applyStepCompletion(existing, target, now);
-
-    // FR-STP-07: completing all steps does NOT auto-complete the parent task.
-    return {
-      ok: true,
-      value: updated,
-      delta: { steps: [updated] },
-    };
+  // FR-STP-07: completing all steps does NOT auto-complete the parent task.
+  const res = await deps.repository.execute({
+    type: 'step.toggleCompletion',
+    stepId: input.stepId,
+    isCompleted: input.isCompleted,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 /**
@@ -121,18 +82,11 @@ export async function deleteStep(
   deps: { readonly repository: Repository },
   input: { readonly stepId: string },
 ): Promise<Result<Step, AppError>> {
-  return runAtomicResult(deps, ({ snapshot }) => {
-    const existing = snapshot.steps.find((s) => s.id === input.stepId);
-    if (!existing) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    return {
-      ok: true,
-      value: existing,
-      delta: { purge: { stepIds: [existing.id] } },
-    };
+  const res = await deps.repository.execute({
+    type: 'step.delete',
+    stepId: input.stepId,
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export async function restoreDeletedStep(
@@ -142,21 +96,11 @@ export async function restoreDeletedStep(
   },
   input: { readonly step: Step },
 ): Promise<Result<Step, AppError>> {
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const parentTask = snapshot.tasks.find((t) => t.id === input.step.taskId);
-    if (!parentTask || parentTask.deletedAt !== null) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const restored: Step = {
-      ...input.step,
-      updatedAt: now,
-    };
-
-    return {
-      ok: true,
-      value: restored,
-      delta: { steps: [restored] },
-    };
+  const res = await deps.repository.execute({
+    type: 'step.restore',
+    step: input.step,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
+

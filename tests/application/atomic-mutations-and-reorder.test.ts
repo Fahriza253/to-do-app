@@ -15,10 +15,10 @@ import {
   restoreFromTrash,
   toggleTaskCompletion,
   updateTask,
-  type AppSnapshot,
-  type SnapshotTransformOutcome,
+  executeWriteCommandInSnapshot,
+  type WriteCommand,
 } from '../../src/application/index.ts';
-import { MIN_POSITION_GAP } from '../../src/domain/index.ts';
+import { createExportPayload, MIN_POSITION_GAP } from '../../src/domain/index.ts';
 import {
   FakeClock,
   FakeIdGenerator,
@@ -36,35 +36,29 @@ function makeEnv(nowIso = '2026-11-14T14:00:00.000Z', timeZone = 'UTC') {
 }
 
 describe('application atomic mutations & unified reordering', () => {
-  it('observes concurrent peer writes inside atomicTransform instead of writing stale reads', async () => {
+  it('observes concurrent peer writes inside execute() instead of writing stale reads', async () => {
     const env = makeEnv();
     const list = await createList(env, { name: 'Work' });
     if (!list.ok) throw new Error('list');
     const task = await createTask(env, { title: 'Original' });
     if (!task.ok) throw new Error('task');
 
-    // Intercept the next atomicTransform right before reading tx state to simulate
+    // Intercept the next execute() right before reading tx state to simulate
     // a peer tab deleting the target list after an outer UI read would have seen it active.
-    const originalAtomic = env.repository.atomicTransform.bind(env.repository);
+    const originalExecute = env.repository.execute.bind(env.repository);
     let injectedPeerDelete = false;
-    vi.spyOn(env.repository, 'atomicTransform').mockImplementation(
-      async <T>(transform: (current: AppSnapshot) => SnapshotTransformOutcome<T>) => {
-        if (!injectedPeerDelete) {
-          injectedPeerDelete = true;
-          await originalAtomic((snap) => {
-            const target = snap.lists.find((l) => l.id === list.value.id)!;
-            return {
-              commit: true,
-              delta: {
-                lists: [{ ...target, deletedAt: '2026-11-14T14:00:00.000Z', deletionBatchId: 'peer' }],
-              },
-              result: undefined,
-            };
-          });
-        }
-        return originalAtomic(transform);
-      },
-    );
+    vi.spyOn(env.repository, 'execute').mockImplementation(async (command) => {
+      if (!injectedPeerDelete) {
+        injectedPeerDelete = true;
+        await originalExecute({
+          type: 'list.delete',
+          listId: list.value.id,
+          batchId: 'peer',
+          nowIso: '2026-11-14T14:00:00.000Z',
+        });
+      }
+      return originalExecute(command);
+    });
 
     const moved = await moveTask(env, { taskId: task.value.id, targetListId: list.value.id });
     expect(moved).toEqual({ ok: false, error: { code: 'CONTAINER_DELETED' } });
@@ -79,28 +73,28 @@ describe('application atomic mutations & unified reordering', () => {
     const t2 = await createTask(env, { title: 'Task 2' });
     if (!t1.ok || !t2.ok) throw new Error('tasks');
 
-    const originalAtomic = env.repository.atomicTransform.bind(env.repository);
-    const recordedOutcomes: Array<SnapshotTransformOutcome<unknown>> = [];
-    vi.spyOn(env.repository, 'atomicTransform').mockImplementation(
-      async <T>(transform: (current: AppSnapshot) => SnapshotTransformOutcome<T>) =>
-        originalAtomic((current) => {
-          const outcome = transform(current);
-          recordedOutcomes.push(outcome);
-          return outcome;
-        }),
-    );
+    const originalExecute = env.repository.execute.bind(env.repository);
+    const recordedCommands: WriteCommand[] = [];
+    const recordedPlans: Array<ReturnType<typeof executeWriteCommandInSnapshot>> = [];
+    vi.spyOn(env.repository, 'execute').mockImplementation(async (command) => {
+      const snap = await env.repository.getSnapshot();
+      recordedCommands.push(command);
+      recordedPlans.push(executeWriteCommandInSnapshot(snap, command));
+      return originalExecute(command);
+    });
 
     await toggleTaskCompletion(env, { taskId: t1.value.id });
 
-    expect(recordedOutcomes).toHaveLength(1);
-    const outcome = recordedOutcomes[0]!;
-    expect(outcome.commit).toBe(true);
-    if (!outcome.commit || !('delta' in outcome)) {
+    expect(recordedCommands).toHaveLength(1);
+    expect(recordedCommands[0]!.type).toBe('task.toggleCompletion');
+    const plan = recordedPlans[0]!;
+    expect(plan.commit).toBe(true);
+    if (!plan.commit) {
       throw new Error('Expected delta commit');
     }
-    expect(outcome.delta.tasks?.map((t) => t.id)).toEqual([t1.value.id]);
-    expect(outcome.delta.groups).toBeUndefined();
-    expect(outcome.delta.lists).toBeUndefined();
+    expect(plan.delta.tasks?.map((t) => t.id)).toEqual([t1.value.id]);
+    expect(plan.delta.groups).toBeUndefined();
+    expect(plan.delta.lists).toBeUndefined();
   });
 
   it('runs NotificationScheduler effects strictly after transaction commit and skips on failure/abort', async () => {
@@ -112,10 +106,10 @@ describe('application atomic mutations & unified reordering', () => {
     if (!t1.ok) throw new Error('task');
 
     const timeline: string[] = [];
-    const originalAtomic = env.repository.atomicTransform.bind(env.repository);
-    vi.spyOn(env.repository, 'atomicTransform').mockImplementation(async (transform) => {
+    const originalExecute = env.repository.execute.bind(env.repository);
+    vi.spyOn(env.repository, 'execute').mockImplementation(async (command) => {
       timeline.push('tx:start');
-      const res = await originalAtomic(transform);
+      const res = await originalExecute(command);
       timeline.push('tx:committed');
       return res;
     });
@@ -158,7 +152,7 @@ describe('application atomic mutations & unified reordering', () => {
     expect(timeline).toEqual(['tx:start', 'tx:committed']);
 
     // Rejection path (tx abort) must propagate rejection and suppress post-commit effects.
-    vi.spyOn(env.repository, 'atomicTransform').mockRejectedValueOnce(new Error('IDB abort'));
+    vi.spyOn(env.repository, 'execute').mockRejectedValueOnce(new Error('IDB abort'));
     await expect(deleteTask(env, { taskId: t1.value.id })).rejects.toThrow('IDB abort');
     expect(timeline).toEqual(['tx:start', 'tx:committed']);
 
@@ -230,17 +224,24 @@ describe('application atomic mutations & unified reordering', () => {
     const gl3 = await createList(env, { name: 'Child 3', groupId: g1.value.id });
     if (!gl1.ok || !gl2.ok || !gl3.ok) throw new Error('group lists');
 
-    await env.repository.atomicTransform(() => ({
-      commit: true,
-      delta: {
-        lists: [
-          { ...gl1.value, position: 1 },
-          { ...gl2.value, position: 1 + MIN_POSITION_GAP / 2 },
-          { ...gl3.value, position: 10 },
-        ],
+    const currentSnap = await env.repository.getSnapshot();
+    const tightPayload = createExportPayload(
+      {
+        ...currentSnap,
+        lists: currentSnap.lists.map((l) => {
+          if (l.id === gl1.value.id) return { ...l, position: 1 };
+          if (l.id === gl2.value.id) return { ...l, position: 1 + MIN_POSITION_GAP / 2 };
+          if (l.id === gl3.value.id) return { ...l, position: 10 };
+          return l;
+        }),
       },
-      result: undefined,
-    }));
+      env.clock.now(),
+    );
+    const seeded = await env.repository.importBackup({
+      parsedPayload: tightPayload,
+      mode: 'replace',
+    });
+    expect(seeded.ok).toBe(true);
     const movedGroupList = await moveList(env, {
       listId: gl3.value.id,
       targetGroupId: g1.value.id,

@@ -1,6 +1,4 @@
-import { isReminderMissed, type Task } from '../../domain/index.ts';
 import type { Clock, NotificationScheduler, Repository } from '../ports/index.ts';
-import { runAtomicValue } from '../use-cases/atomic-mutation.ts';
 import { projectSearchResults } from './search.ts';
 import { projectSidebarCounts, projectSidebarTree } from './sidebar.ts';
 import {
@@ -191,30 +189,11 @@ export async function openTask(
   deps: { readonly repository: Repository; readonly clock: Clock },
   taskId: string,
 ): Promise<OpenTaskOutcome | null> {
-  return runAtomicValue(deps, ({ snapshot, now }) => {
-    const task = snapshot.tasks.find((t) => t.id === taskId);
-    if (!task || task.deletedAt !== null) {
-      return { result: null };
-    }
-
-    const outcome: OpenTaskOutcome = {
-      taskId: task.id,
-      listId: task.listId,
-    };
-
-    if (!isReminderMissed(task, now)) {
-      return { result: outcome };
-    }
-
-    const updated: Task = {
-      ...task,
-      reminderFiredAt: now,
-      updatedAt: now,
-    };
-
-    return {
-      delta: { tasks: [updated] },
-      result: outcome,
-    };
+  const res = await deps.repository.execute({
+    type: 'reminder.ackOnOpen',
+    taskId,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? res.value.value : null;
 }
+

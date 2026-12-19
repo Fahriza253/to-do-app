@@ -1,18 +1,7 @@
-import {
-  planEmptyTrash,
-  planExpiredTrashPurge,
-  planRestore,
-  planSingleItemPurge,
-  type Result,
-} from '../../domain/index.ts';
+import { err, ok, type Result } from '../../domain/index.ts';
 import type { AppError } from '../errors.ts';
 import type { Clock, NotificationScheduler, Repository } from '../ports/index.ts';
-import {
-  cancelTaskNotifications,
-  runAtomicResult,
-  runAtomicValue,
-  scheduleTaskRemindersIfGranted,
-} from './atomic-mutation.ts';
+import { reconcileReminderEffects } from './atomic-mutation.ts';
 
 /**
  * Trash, restore, and purge use cases.
@@ -33,37 +22,19 @@ export async function restoreFromTrash(
   },
   input: { readonly targetType: 'group' | 'list' | 'task'; readonly targetId: string },
 ): Promise<Result<RestoreOutcome, AppError>> {
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const plan = planRestore(input.targetType, input.targetId, snapshot, now);
-    if (!plan) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const outcome: RestoreOutcome = {
-      detachedToRoot: plan.detachedToRoot,
-      detachedKind: plan.detachedKind,
-      restoredTaskIds: plan.restoredTaskIds,
-    };
-
-    return {
-      ok: true,
-      value: outcome,
-      delta: {
-        groups: plan.updatedGroups,
-        lists: plan.updatedLists,
-        tasks: plan.updatedTasks,
-      },
-      postCommit: async () => {
-        // Reschedule future reminders on restored incomplete tasks if permission granted.
-        await scheduleTaskRemindersIfGranted(
-          deps.notificationScheduler,
-          plan.updatedTasks,
-          now,
-        );
-        return outcome;
-      },
-    };
+  const res = await deps.repository.execute({
+    type: 'trash.restore',
+    targetType: input.targetType,
+    targetId: input.targetId,
+    nowIso: deps.clock.now(),
   });
+  if (!res.ok) {
+    return err(res.error);
+  }
+
+  // Reschedule future reminders on restored incomplete tasks if permission granted.
+  await reconcileReminderEffects(deps.notificationScheduler, res.value.effects);
+  return ok(res.value.value);
 }
 
 export async function purgeTrashItem(
@@ -73,46 +44,30 @@ export async function purgeTrashItem(
   },
   input: { readonly targetType: 'group' | 'list' | 'task'; readonly targetId: string },
 ): Promise<Result<void, AppError>> {
-  return runAtomicResult(deps, ({ snapshot }) => {
-    const plan = planSingleItemPurge(input.targetType, input.targetId, snapshot);
-    if (!plan) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    return {
-      ok: true,
-      value: undefined,
-      delta: { purge: plan },
-      postCommit: async () => {
-        await cancelTaskNotifications(deps.notificationScheduler, plan.taskIds);
-      },
-    };
+  const res = await deps.repository.execute({
+    type: 'trash.purgeItem',
+    targetType: input.targetType,
+    targetId: input.targetId,
   });
+  if (!res.ok) {
+    return err(res.error);
+  }
+
+  await reconcileReminderEffects(deps.notificationScheduler, res.value.effects);
+  return ok(undefined);
 }
 
 export async function emptyTrash(deps: {
   readonly repository: Repository;
   readonly notificationScheduler: NotificationScheduler;
 }): Promise<Result<number, AppError>> {
-  return runAtomicResult(deps, ({ snapshot }) => {
-    const plan = planEmptyTrash(snapshot);
-    const totalRemoved =
-      plan.groupIds.length + plan.listIds.length + plan.taskIds.length;
+  const res = await deps.repository.execute({ type: 'trash.empty' });
+  if (!res.ok) {
+    return err(res.error);
+  }
 
-    if (totalRemoved === 0) {
-      return { ok: true, value: 0 };
-    }
-
-    return {
-      ok: true,
-      value: totalRemoved,
-      delta: { purge: plan },
-      postCommit: async () => {
-        await cancelTaskNotifications(deps.notificationScheduler, plan.taskIds);
-        return totalRemoved;
-      },
-    };
-  });
+  await reconcileReminderEffects(deps.notificationScheduler, res.value.effects);
+  return ok(res.value.value);
 }
 
 /**
@@ -123,21 +78,15 @@ export async function runAutoPurge(deps: {
   readonly clock: Clock;
   readonly notificationScheduler: NotificationScheduler;
 }): Promise<number> {
-  return runAtomicValue(deps, ({ snapshot, now }) => {
-    const plan = planExpiredTrashPurge(snapshot, now);
-    const totalRemoved =
-      plan.groupIds.length + plan.listIds.length + plan.taskIds.length;
-
-    if (totalRemoved === 0) {
-      return { result: 0 };
-    }
-
-    return {
-      delta: { purge: plan },
-      result: totalRemoved,
-      postCommit: async () => {
-        await cancelTaskNotifications(deps.notificationScheduler, plan.taskIds);
-      },
-    };
+  const res = await deps.repository.execute({
+    type: 'trash.autoPurge',
+    nowIso: deps.clock.now(),
   });
+  if (!res.ok) {
+    return 0;
+  }
+
+  await reconcileReminderEffects(deps.notificationScheduler, res.value.effects);
+  return res.value.value;
 }
+

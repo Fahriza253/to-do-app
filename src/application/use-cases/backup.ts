@@ -2,9 +2,7 @@ import {
   canScheduleReminder,
   createExportPayload,
   err,
-  mergeBackupData,
   ok,
-  validateAndMigrateBackup,
   type Result,
   type Task,
 } from '../../domain/index.ts';
@@ -12,6 +10,7 @@ import type { AppError } from '../errors.ts';
 import type {
   Clock,
   FileGateway,
+  ImportBackupExecutionValue,
   NotificationScheduler,
   Repository,
 } from '../ports/index.ts';
@@ -52,15 +51,6 @@ export async function exportBackup(deps: {
   }
 }
 
-type AtomicImportOutcome =
-  | { readonly ok: false; readonly error: AppError }
-  | {
-      readonly ok: true;
-      readonly importedTaskCount: number;
-      readonly previousTaskIds: readonly string[];
-      readonly nextTasks: readonly Task[];
-    };
-
 export async function importBackupFromJson(
   deps: {
     readonly repository: Repository;
@@ -79,36 +69,11 @@ export async function importBackupFromJson(
     return err({ code: 'INVALID_JSON' });
   }
 
-  let outcome: AtomicImportOutcome;
+  let outcome: Result<ImportBackupExecutionValue, AppError>;
   try {
-    outcome = await deps.repository.atomicTransform<AtomicImportOutcome>((existing) => {
-      const validation = validateAndMigrateBackup(parsed, existing, input.mode);
-      if (!validation.ok) {
-        const newer = validation.error.find((p) => p.code === 'NEWER_SCHEMA_VERSION');
-        const error: AppError = newer
-          ? { code: 'NEWER_SCHEMA_VERSION' }
-          : { code: 'BACKUP_VALIDATION_FAILED', problems: validation.error };
-        return {
-          commit: false,
-          result: { ok: false, error },
-        };
-      }
-
-      const nextSnapshot =
-        input.mode === 'replace'
-          ? validation.value
-          : mergeBackupData(existing, validation.value);
-
-      return {
-        commit: true,
-        snapshot: nextSnapshot,
-        result: {
-          ok: true,
-          importedTaskCount: validation.value.tasks.length,
-          previousTaskIds: existing.tasks.map((t) => t.id),
-          nextTasks: nextSnapshot.tasks,
-        },
-      };
+    outcome = await deps.repository.importBackup({
+      parsedPayload: parsed,
+      mode: input.mode,
     });
   } catch {
     return err({ code: 'IMPORT_FAILED' });
@@ -118,12 +83,14 @@ export async function importBackupFromJson(
     return err(outcome.error);
   }
 
+  const { importedTaskCount, previousTaskIds, nextTasks } = outcome.value;
+
   // Reconcile scheduled notifications best-effort after atomic commit (ADR-025).
   try {
     const now = deps.clock.now();
     const permission = await deps.notificationScheduler.getPermission();
-    const nextTaskIds = new Set(outcome.nextTasks.map((task) => task.id));
-    const removedTaskIds = Array.from(new Set(outcome.previousTaskIds)).filter(
+    const nextTaskIds = new Set(nextTasks.map((task) => task.id));
+    const removedTaskIds = Array.from(new Set(previousTaskIds)).filter(
       (id) => !nextTaskIds.has(id),
     );
     const reconcileTask = async (task: Task): Promise<void> => {
@@ -138,12 +105,13 @@ export async function importBackupFromJson(
     };
 
     await Promise.allSettled([
-      ...outcome.nextTasks.map((task) => reconcileTask(task)),
+      ...nextTasks.map((task) => reconcileTask(task)),
       ...removedTaskIds.map((removedId) => cancelRemoved(removedId)),
     ]);
   } catch {
     // Best-effort notification reconciliation; database state is already committed.
   }
 
-  return ok({ importedTaskCount: outcome.importedTaskCount });
+  return ok({ importedTaskCount });
 }
+

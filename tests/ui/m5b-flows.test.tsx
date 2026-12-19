@@ -11,7 +11,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../src/App.tsx';
 import type { List, Step, Task } from '../../src/domain/index.ts';
-import { IndexedDBRepository } from '../../src/infrastructure/web/indexeddb-repository.ts';
+import { DexieRepository } from '../../src/infrastructure/web/dexie-repository.ts';
 import { InMemoryRepository } from '../fakes/in-memory-ports.ts';
 import { createTestServices } from '../fakes/test-app-services.ts';
 
@@ -397,7 +397,7 @@ describe('ui/M5b Polish flows (FR-SRC, FR-LOC, NFR-OFF, NFR-DATA-03, NFR-PERF, A
     view1.unmount();
     view2.unmount();
 
-    // Part B: Verify IndexedDBRepository BroadcastChannel cross-tab relay & self-echo filtering
+    // Part B: Verify DexieRepository BroadcastChannel cross-tab relay & self-echo filtering
     const channels = new Set<FakeBroadcastChannel>();
     class FakeBroadcastChannel {
       readonly name: string;
@@ -419,8 +419,8 @@ describe('ui/M5b Polish flows (FR-SRC, FR-LOC, NFR-OFF, NFR-DATA-03, NFR-PERF, A
     }
     vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
 
-    const repoA = new IndexedDBRepository();
-    const repoB = new IndexedDBRepository();
+    const repoA = new DexieRepository();
+    const repoB = new DexieRepository();
     const listenerB = vi.fn();
     repoB.subscribe(listenerB);
 

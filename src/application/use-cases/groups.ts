@@ -1,7 +1,6 @@
 import {
-  appendPosition,
   err,
-  planGroupSoftDelete,
+  ok,
   validateGroupName,
   type Group,
   type Result,
@@ -13,8 +12,7 @@ import type {
   NotificationScheduler,
   Repository,
 } from '../ports/index.ts';
-import { cancelTaskNotifications, runAtomicResult } from './atomic-mutation.ts';
-import { reorderInRootScope } from './reorder.ts';
+import { reconcileReminderEffects } from './atomic-mutation.ts';
 
 /**
  * Group use cases.
@@ -34,30 +32,13 @@ export async function createGroup(
     return err({ code: validName.error });
   }
 
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const rootPositions = [
-      ...snapshot.groups.filter((g) => g.deletedAt === null).map((g) => g.position),
-      ...snapshot.lists
-        .filter((l) => l.deletedAt === null && l.groupId === null)
-        .map((l) => l.position),
-    ];
-
-    const group: Group = {
-      id: deps.idGenerator.nextId(),
-      name: validName.value,
-      position: appendPosition(rootPositions),
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-      deletionBatchId: null,
-    };
-
-    return {
-      ok: true,
-      value: group,
-      delta: { groups: [group] },
-    };
+  const res = await deps.repository.execute({
+    type: 'group.create',
+    id: deps.idGenerator.nextId(),
+    name: validName.value,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export async function renameGroup(
@@ -72,24 +53,13 @@ export async function renameGroup(
     return err({ code: validName.error });
   }
 
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const existing = snapshot.groups.find((g) => g.id === input.groupId);
-    if (!existing || existing.deletedAt !== null) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const updated: Group = {
-      ...existing,
-      name: validName.value,
-      updatedAt: now,
-    };
-
-    return {
-      ok: true,
-      value: updated,
-      delta: { groups: [updated] },
-    };
+  const res = await deps.repository.execute({
+    type: 'group.rename',
+    groupId: input.groupId,
+    name: validName.value,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export interface DeleteGroupOutcome {
@@ -107,43 +77,19 @@ export async function deleteGroup(
   },
   input: { readonly groupId: string },
 ): Promise<Result<DeleteGroupOutcome, AppError>> {
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const exists = snapshot.groups.some(
-      (g) => g.id === input.groupId && g.deletedAt === null,
-    );
-    if (!exists) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const batchId = deps.idGenerator.nextId();
-    const plan = planGroupSoftDelete(input.groupId, snapshot, now, batchId);
-    if (!plan) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    return {
-      ok: true,
-      value: {
-        batchId,
-        affectedListCount: plan.affectedListCount,
-        affectedTaskCount: plan.affectedTaskCount,
-      },
-      delta: {
-        groups: plan.updatedGroups,
-        lists: plan.updatedLists,
-        tasks: plan.updatedTasks,
-      },
-      postCommit: async () => {
-        // FR-REM-08 / BR-06: cancel pending notifications for soft-deleted tasks.
-        await cancelTaskNotifications(deps.notificationScheduler, plan.cancelledTaskIds);
-        return {
-          batchId,
-          affectedListCount: plan.affectedListCount,
-          affectedTaskCount: plan.affectedTaskCount,
-        };
-      },
-    };
+  const res = await deps.repository.execute({
+    type: 'group.delete',
+    groupId: input.groupId,
+    batchId: deps.idGenerator.nextId(),
+    nowIso: deps.clock.now(),
   });
+  if (!res.ok) {
+    return err(res.error);
+  }
+
+  // FR-REM-08 / BR-06: cancel pending notifications for soft-deleted tasks.
+  await reconcileReminderEffects(deps.notificationScheduler, res.value.effects);
+  return ok(res.value.value);
 }
 
 /**
@@ -161,42 +107,13 @@ export async function reorderRootItem(
     readonly targetIndex: number;
   },
 ): Promise<Result<void, AppError>> {
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const movingItem =
-      input.itemType === 'group'
-        ? (() => {
-            const entity = snapshot.groups.find(
-              (g) => g.id === input.itemId && g.deletedAt === null,
-            );
-            return entity ? { kind: 'group' as const, entity } : null;
-          })()
-        : (() => {
-            const entity = snapshot.lists.find(
-              (l) =>
-                l.id === input.itemId && l.deletedAt === null && l.groupId === null,
-            );
-            return entity ? { kind: 'list' as const, entity } : null;
-          })();
-
-    if (!movingItem) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const { updatedGroups, updatedLists } = reorderInRootScope(
-      snapshot.groups,
-      snapshot.lists,
-      movingItem,
-      input.targetIndex,
-      now,
-    );
-
-    return {
-      ok: true,
-      value: undefined,
-      delta: {
-        groups: updatedGroups,
-        lists: updatedLists,
-      },
-    };
+  const res = await deps.repository.execute({
+    type: 'root.reorder',
+    itemType: input.itemType,
+    itemId: input.itemId,
+    targetIndex: input.targetIndex,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(undefined) : err(res.error);
 }
+

@@ -1,4 +1,12 @@
-import type { Group, List, Settings, Step, Task } from '../../domain/index.ts';
+import type { Group, List, Result, Settings, Step, Task } from '../../domain/index.ts';
+import type { AppError } from '../errors.ts';
+import type {
+  ImportBackupCommand,
+  ImportBackupExecutionValue,
+  WriteCommand,
+  WriteCommandResultMap,
+  WriteExecutionResult,
+} from './write-commands.ts';
 
 /**
  * Persistence port (implemented by IndexedDB in web, or SQLite in Tauri).
@@ -27,11 +35,6 @@ export interface RepositoryDelta {
   readonly settings?: Settings;
 }
 
-export type SnapshotTransformOutcome<T> =
-  | { readonly commit: true; readonly snapshot: AppSnapshot; readonly result: T }
-  | { readonly commit: true; readonly delta: RepositoryDelta; readonly result: T }
-  | { readonly commit: false; readonly result: T };
-
 export interface Repository {
   // Granular single-entity reads
   getGroupById(id: string): Promise<Group | null>;
@@ -53,10 +56,13 @@ export interface Repository {
   listAllSteps(): Promise<readonly Step[]>;
   getSnapshot(): Promise<AppSnapshot>;
 
-  // Atomic writes (all mutations & imports commit through a single transaction seam)
-  atomicTransform<T>(
-    transform: (current: AppSnapshot) => SnapshotTransformOutcome<T>,
-  ): Promise<T>;
+  // Command-based write seam & bulk backup import (docs/adr/0001-command-based-repository-seam.md)
+  execute<C extends WriteCommand>(
+    command: C,
+  ): Promise<WriteExecutionResult<WriteCommandResultMap[C['type']]>>;
+  importBackup(
+    command: ImportBackupCommand,
+  ): Promise<Result<ImportBackupExecutionValue, AppError>>;
 
   /** Subscribe to changes initiated in other tabs (NFR-DATA-03). */
   subscribe(listener: () => void): () => void;

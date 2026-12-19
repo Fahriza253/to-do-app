@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+### Added
+
+- **See why the app cannot load your tasks when storage is blocked** — If the browser denies access to the local database, show a full-screen message in English or Indonesian with guidance and a **Retry** action instead of a blank screen.
+
+### Changed
+
+- **Match the UI to your browser language on first load** — Until saved settings arrive from local storage, use Indonesian when the browser language starts with `id`, and English otherwise, instead of always defaulting to English.
+
 ## [0.1.0] - 2026-12-16
 
 First public release of the offline-first web todo app (MVP).

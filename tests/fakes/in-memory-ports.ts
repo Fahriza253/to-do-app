@@ -1,20 +1,29 @@
-import type {
-  AppSnapshot,
-  Clock,
-  FileGateway,
-  IdGenerator,
-  NotificationPermissionState,
-  NotificationScheduler,
-  PickTextFileResult,
-  Repository,
-  SaveTextFileResult,
-  SnapshotTransformOutcome,
+import {
+  executeImportBackupInSnapshot,
+  executeWriteCommandInSnapshot,
+  type AppError,
+  type AppSnapshot,
+  type Clock,
+  type FileGateway,
+  type IdGenerator,
+  type ImportBackupCommand,
+  type ImportBackupExecutionValue,
+  type NotificationPermissionState,
+  type NotificationScheduler,
+  type PickTextFileResult,
+  type Repository,
+  type RepositoryDelta,
+  type SaveTextFileResult,
+  type WriteCommand,
+  type WriteCommandResultMap,
+  type WriteExecutionResult,
 } from '../../src/application/index.ts';
 import {
   createDefaultSettings,
   type Group,
   type List,
   type LocalDateTimeParts,
+  type Result,
   type Settings,
   type Step,
   type Task,
@@ -247,41 +256,60 @@ export class InMemoryRepository implements Repository {
     };
   }
 
-  async atomicTransform<T>(
-    transform: (current: AppSnapshot) => SnapshotTransformOutcome<T>,
-  ): Promise<T> {
-    const current: AppSnapshot = {
+  private currentSnapshot(): AppSnapshot {
+    return {
       groups: Array.from(this.groups.values()),
       lists: Array.from(this.lists.values()),
       tasks: Array.from(this.tasks.values()),
       steps: Array.from(this.steps.values()),
       settings: this.settings,
     };
-    const outcome = transform(current);
-    if (!outcome.commit) {
-      return outcome.result;
+  }
+
+  private applySnapshot(snapshot: AppSnapshot): void {
+    this.groups = new Map(snapshot.groups.map((g) => [g.id, g]));
+    this.lists = new Map(snapshot.lists.map((l) => [l.id, l]));
+    this.tasks = new Map(snapshot.tasks.map((t) => [t.id, t]));
+    this.steps = new Map(snapshot.steps.map((s) => [s.id, s]));
+    this.settings = snapshot.settings;
+  }
+
+  private applyDelta(delta: RepositoryDelta): void {
+    for (const g of delta.groups ?? []) this.groups.set(g.id, g);
+    for (const l of delta.lists ?? []) this.lists.set(l.id, l);
+    for (const t of delta.tasks ?? []) this.tasks.set(t.id, t);
+    for (const s of delta.steps ?? []) this.steps.set(s.id, s);
+    for (const id of delta.purge?.groupIds ?? []) this.groups.delete(id);
+    for (const id of delta.purge?.listIds ?? []) this.lists.delete(id);
+    for (const id of delta.purge?.taskIds ?? []) this.tasks.delete(id);
+    for (const id of delta.purge?.stepIds ?? []) this.steps.delete(id);
+    if (delta.settings) {
+      this.settings = delta.settings;
     }
-    if ('snapshot' in outcome) {
-      this.groups = new Map(outcome.snapshot.groups.map((g) => [g.id, g]));
-      this.lists = new Map(outcome.snapshot.lists.map((l) => [l.id, l]));
-      this.tasks = new Map(outcome.snapshot.tasks.map((t) => [t.id, t]));
-      this.steps = new Map(outcome.snapshot.steps.map((s) => [s.id, s]));
-      this.settings = outcome.snapshot.settings;
-    } else {
-      for (const g of outcome.delta.groups ?? []) this.groups.set(g.id, g);
-      for (const l of outcome.delta.lists ?? []) this.lists.set(l.id, l);
-      for (const t of outcome.delta.tasks ?? []) this.tasks.set(t.id, t);
-      for (const s of outcome.delta.steps ?? []) this.steps.set(s.id, s);
-      for (const id of outcome.delta.purge?.groupIds ?? []) this.groups.delete(id);
-      for (const id of outcome.delta.purge?.listIds ?? []) this.lists.delete(id);
-      for (const id of outcome.delta.purge?.taskIds ?? []) this.tasks.delete(id);
-      for (const id of outcome.delta.purge?.stepIds ?? []) this.steps.delete(id);
-      if (outcome.delta.settings) {
-        this.settings = outcome.delta.settings;
-      }
+  }
+
+  async execute<C extends WriteCommand>(
+    command: C,
+  ): Promise<WriteExecutionResult<WriteCommandResultMap[C['type']]>> {
+    const plan = executeWriteCommandInSnapshot(this.currentSnapshot(), command);
+    if (!plan.commit) {
+      return plan.result;
     }
+    this.applyDelta(plan.delta);
     this.notify();
-    return outcome.result;
+    return plan.result;
+  }
+
+  async importBackup(
+    command: ImportBackupCommand,
+  ): Promise<Result<ImportBackupExecutionValue, AppError>> {
+    const plan = executeImportBackupInSnapshot(this.currentSnapshot(), command);
+    if (!plan.commit) {
+      return plan.result;
+    }
+    this.applySnapshot(plan.snapshot);
+    this.notify();
+    return plan.result;
   }
 
   subscribe(listener: () => void): () => void {

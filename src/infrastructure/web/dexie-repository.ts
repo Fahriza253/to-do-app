@@ -1,86 +1,38 @@
-import type {
-  AppSnapshot,
-  Repository,
-  RepositoryDelta,
-  SnapshotTransformOutcome,
+import {
+  executeImportBackupInSnapshot,
+  executeWriteCommandInSnapshot,
+  type AppError,
+  type AppSnapshot,
+  type ImportBackupCommand,
+  type ImportBackupExecutionValue,
+  type Repository,
+  type RepositoryDelta,
+  type WriteCommand,
+  type WriteCommandResultMap,
+  type WriteExecutionResult,
 } from '../../application/index.ts';
 import {
   createDefaultSettings,
   type Group,
   type List,
-  type Locale,
+  type Result,
   type Settings,
   type Step,
   type Task,
 } from '../../domain/index.ts';
+import { detectDeviceLocale } from './detect-locale.ts';
+import {
+  DB_NAME,
+  SETTINGS_KEY,
+  SYNC_CHANNEL_NAME,
+  TodoDexieDb,
+} from './todo-dexie-db.ts';
 
 /**
- * IndexedDB Repository adapter with schema migrations, durable transactions,
- * storage persistence request, and BroadcastChannel multi-tab sync.
- * Ref: PRODUCT.md Section 10.3, NFR-DATA-01 to NFR-DATA-04, AC-15.
+ * Dexie.js Repository adapter with in-memory read caching, durable atomic
+ * transactions, storage persistence request, and BroadcastChannel multi-tab sync.
+ * Ref: .scratch/dexie-migration/spec.md, PRODUCT.md Section 10.3, NFR-DATA-01 to NFR-DATA-04.
  */
-
-const DB_NAME = 'todo-app-db';
-const DB_VERSION = 1;
-const SETTINGS_KEY = 'app-settings';
-const SYNC_CHANNEL_NAME = 'todo-app-sync';
-
-const STORES = {
-  groups: 'groups',
-  lists: 'lists',
-  tasks: 'tasks',
-  steps: 'steps',
-  settings: 'settings',
-} as const;
-
-interface StoredSettingsRecord extends Settings {
-  readonly key: string;
-}
-
-export function detectDeviceLocale(): Locale {
-  if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
-    if (navigator.language.toLowerCase().startsWith('id')) {
-      return 'id';
-    }
-  }
-  return 'en';
-}
-
-function requestToPromise<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
-  });
-}
-
-function transactionDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
-    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
-  });
-}
-
-function runSchemaMigrations(db: IDBDatabase, oldVersion: number): void {
-  // NFR-DATA-04: Ordered schema migrations.
-  if (oldVersion < 1) {
-    const groupsStore = db.createObjectStore(STORES.groups, { keyPath: 'id' });
-    groupsStore.createIndex('deletedAt', 'deletedAt', { unique: false });
-
-    const listsStore = db.createObjectStore(STORES.lists, { keyPath: 'id' });
-    listsStore.createIndex('groupId', 'groupId', { unique: false });
-    listsStore.createIndex('deletedAt', 'deletedAt', { unique: false });
-
-    const tasksStore = db.createObjectStore(STORES.tasks, { keyPath: 'id' });
-    tasksStore.createIndex('listId', 'listId', { unique: false });
-    tasksStore.createIndex('deletedAt', 'deletedAt', { unique: false });
-
-    const stepsStore = db.createObjectStore(STORES.steps, { keyPath: 'id' });
-    stepsStore.createIndex('taskId', 'taskId', { unique: false });
-
-    db.createObjectStore(STORES.settings, { keyPath: 'key' });
-  }
-}
 
 interface CachedStoreState {
   readonly groups: Map<string, Group>;
@@ -90,20 +42,27 @@ interface CachedStoreState {
   settings: Settings;
 }
 
-export class IndexedDBRepository implements Repository {
-  private dbPromise: Promise<IDBDatabase> | null = null;
+export class DexieRepository implements Repository {
+  private readonly dbName: string;
+  private dbPromise: Promise<TodoDexieDb> | null = null;
   private cache: CachedStoreState | null = null;
   private loadPromise: Promise<CachedStoreState> | null = null;
   private cacheGeneration = 0;
   private disposed = false;
   private readonly channel: BroadcastChannel | null;
   private readonly listeners = new Set<() => void>();
-  private readonly tabId = crypto.randomUUID ? crypto.randomUUID() : String(Math.random());
+  private readonly tabId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : String(Math.random());
 
-  constructor() {
+  constructor(dbName: string = DB_NAME) {
+    this.dbName = dbName;
+
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
       this.channel.onmessage = (event: MessageEvent<unknown>) => {
+        if (this.disposed) return;
         const data = event.data as { readonly sender?: string } | null;
         if (data && data.sender === this.tabId) return;
         this.invalidateCache();
@@ -122,50 +81,50 @@ export class IndexedDBRepository implements Repository {
     this.cacheGeneration += 1;
   }
 
-  private getDb(): Promise<IDBDatabase> {
+  private getDb(): Promise<TodoDexieDb> {
     if (!this.dbPromise) {
-      this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, DB_VERSION);
+      const db = new TodoDexieDb(this.dbName);
+      db.on('versionchange', () => {
+        db.close();
+        if (this.dbPromise === openPromise) {
+          this.dbPromise = null;
+        }
+        this.invalidateCache();
+      });
 
-        request.onupgradeneeded = (event) => {
-          const db = request.result;
-          runSchemaMigrations(db, event.oldVersion);
-        };
-
-        request.onsuccess = () => {
-          const db = request.result;
-          db.onversionchange = () => {
+      const openPromise = db.open().then(
+        () => {
+          if (this.disposed) {
             db.close();
-            this.dbPromise = null;
-            this.invalidateCache();
-          };
+            throw new Error('DexieRepository has been disposed');
+          }
           // NFR-DATA-01: Request persistent storage best-effort.
           if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
             void navigator.storage.persist().catch(() => undefined);
           }
-          resolve(db);
-        };
+          return db;
+        },
+        (error: unknown) => {
+          db.close();
+          if (this.dbPromise === openPromise) {
+            this.dbPromise = null;
+          }
+          throw error;
+        },
+      );
 
-        request.onerror = () => {
-          this.dbPromise = null;
-          reject(request.error ?? new Error('Failed to open IndexedDB'));
-        };
-      });
+      this.dbPromise = openPromise;
     }
     return this.dbPromise;
   }
 
-  private async readSnapshotFromTx(tx: IDBTransaction): Promise<AppSnapshot> {
+  private async readSnapshotFromDb(db: TodoDexieDb): Promise<AppSnapshot> {
     const [groups, lists, tasks, steps, storedSettings] = await Promise.all([
-      requestToPromise(tx.objectStore(STORES.groups).getAll() as IDBRequest<Group[]>),
-      requestToPromise(tx.objectStore(STORES.lists).getAll() as IDBRequest<List[]>),
-      requestToPromise(tx.objectStore(STORES.tasks).getAll() as IDBRequest<Task[]>),
-      requestToPromise(tx.objectStore(STORES.steps).getAll() as IDBRequest<Step[]>),
-      requestToPromise(
-        tx.objectStore(STORES.settings).get(SETTINGS_KEY) as IDBRequest<
-          StoredSettingsRecord | undefined
-        >,
-      ),
+      db.groups.toArray(),
+      db.lists.toArray(),
+      db.tasks.toArray(),
+      db.steps.toArray(),
+      db.settings.get(SETTINGS_KEY),
     ]);
 
     const settings: Settings = storedSettings
@@ -179,60 +138,65 @@ export class IndexedDBRepository implements Repository {
     return { groups, lists, tasks, steps, settings };
   }
 
-  private writeSnapshotToTx(tx: IDBTransaction, snapshot: AppSnapshot): void {
-    const groupStore = tx.objectStore(STORES.groups);
-    const listStore = tx.objectStore(STORES.lists);
-    const taskStore = tx.objectStore(STORES.tasks);
-    const stepStore = tx.objectStore(STORES.steps);
-    const settingsStore = tx.objectStore(STORES.settings);
+  private async writeSnapshotToDb(db: TodoDexieDb, snapshot: AppSnapshot): Promise<void> {
+    await Promise.all([
+      db.groups.clear(),
+      db.lists.clear(),
+      db.tasks.clear(),
+      db.steps.clear(),
+    ]);
 
-    groupStore.clear();
-    listStore.clear();
-    taskStore.clear();
-    stepStore.clear();
-
-    for (const g of snapshot.groups) groupStore.put(g);
-    for (const l of snapshot.lists) listStore.put(l);
-    for (const t of snapshot.tasks) taskStore.put(t);
-    for (const s of snapshot.steps) stepStore.put(s);
-    settingsStore.put({ ...snapshot.settings, key: SETTINGS_KEY });
+    const writes: Array<Promise<unknown>> = [
+      db.settings.put({ ...snapshot.settings, key: SETTINGS_KEY }),
+    ];
+    if (snapshot.groups.length) {
+      writes.push(db.groups.bulkPut([...snapshot.groups]));
+    }
+    if (snapshot.lists.length) {
+      writes.push(db.lists.bulkPut([...snapshot.lists]));
+    }
+    if (snapshot.tasks.length) {
+      writes.push(db.tasks.bulkPut([...snapshot.tasks]));
+    }
+    if (snapshot.steps.length) {
+      writes.push(db.steps.bulkPut([...snapshot.steps]));
+    }
+    await Promise.all(writes);
   }
 
-  private writeDeltaToTx(tx: IDBTransaction, delta: RepositoryDelta): void {
+  private async writeDeltaToDb(db: TodoDexieDb, delta: RepositoryDelta): Promise<void> {
+    const writes: Array<Promise<unknown>> = [];
+
     if (delta.groups?.length) {
-      const store = tx.objectStore(STORES.groups);
-      for (const g of delta.groups) store.put(g);
+      writes.push(db.groups.bulkPut([...delta.groups]));
     }
     if (delta.lists?.length) {
-      const store = tx.objectStore(STORES.lists);
-      for (const l of delta.lists) store.put(l);
+      writes.push(db.lists.bulkPut([...delta.lists]));
     }
     if (delta.tasks?.length) {
-      const store = tx.objectStore(STORES.tasks);
-      for (const t of delta.tasks) store.put(t);
+      writes.push(db.tasks.bulkPut([...delta.tasks]));
     }
     if (delta.steps?.length) {
-      const store = tx.objectStore(STORES.steps);
-      for (const s of delta.steps) store.put(s);
+      writes.push(db.steps.bulkPut([...delta.steps]));
     }
     if (delta.purge?.groupIds?.length) {
-      const store = tx.objectStore(STORES.groups);
-      for (const id of delta.purge.groupIds) store.delete(id);
+      writes.push(db.groups.bulkDelete([...delta.purge.groupIds]));
     }
     if (delta.purge?.listIds?.length) {
-      const store = tx.objectStore(STORES.lists);
-      for (const id of delta.purge.listIds) store.delete(id);
+      writes.push(db.lists.bulkDelete([...delta.purge.listIds]));
     }
     if (delta.purge?.taskIds?.length) {
-      const store = tx.objectStore(STORES.tasks);
-      for (const id of delta.purge.taskIds) store.delete(id);
+      writes.push(db.tasks.bulkDelete([...delta.purge.taskIds]));
     }
     if (delta.purge?.stepIds?.length) {
-      const store = tx.objectStore(STORES.steps);
-      for (const id of delta.purge.stepIds) store.delete(id);
+      writes.push(db.steps.bulkDelete([...delta.purge.stepIds]));
     }
     if (delta.settings) {
-      tx.objectStore(STORES.settings).put({ ...delta.settings, key: SETTINGS_KEY });
+      writes.push(db.settings.put({ ...delta.settings, key: SETTINGS_KEY }));
+    }
+
+    if (writes.length > 0) {
+      await Promise.all(writes);
     }
   }
 
@@ -263,11 +227,11 @@ export class IndexedDBRepository implements Repository {
 
   private async loadStateFromDb(): Promise<CachedStoreState> {
     const db = await this.getDb();
-    const tx = db.transaction(
-      [STORES.groups, STORES.lists, STORES.tasks, STORES.steps, STORES.settings],
-      'readonly',
+    const snapshot = await db.transaction(
+      'r',
+      [db.groups, db.lists, db.tasks, db.steps, db.settings],
+      () => this.readSnapshotFromDb(db),
     );
-    const snapshot = await this.readSnapshotFromTx(tx);
 
     return {
       groups: new Map(snapshot.groups.map((g) => [g.id, g])),
@@ -331,8 +295,9 @@ export class IndexedDBRepository implements Repository {
     this.listeners.clear();
     this.channel?.close();
     if (this.dbPromise) {
-      void this.dbPromise.then((db) => db.close()).catch(() => undefined);
+      const pending = this.dbPromise;
       this.dbPromise = null;
+      void pending.then((db) => db.close()).catch(() => undefined);
     }
   }
 
@@ -434,60 +399,81 @@ export class IndexedDBRepository implements Repository {
     };
   }
 
-  async atomicTransform<T>(
-    transform: (current: AppSnapshot) => SnapshotTransformOutcome<T>,
-  ): Promise<T> {
-    const db = await this.getDb();
-    const tx = db.transaction(
-      [STORES.groups, STORES.lists, STORES.tasks, STORES.steps, STORES.settings],
-      'readwrite',
-    );
+  private buildCacheFromSnapshot(snapshot: AppSnapshot): CachedStoreState {
+    return {
+      groups: new Map(snapshot.groups.map((g) => [g.id, g])),
+      lists: new Map(snapshot.lists.map((l) => [l.id, l])),
+      tasks: new Map(snapshot.tasks.map((t) => [t.id, t])),
+      steps: new Map(snapshot.steps.map((s) => [s.id, s])),
+      settings: snapshot.settings,
+    };
+  }
 
-    const donePromise = transactionDone(tx);
-    const current = await this.readSnapshotFromTx(tx);
-
-    let outcome: SnapshotTransformOutcome<T>;
-    try {
-      outcome = transform(current);
-    } catch (error) {
-      try {
-        tx.abort();
-      } catch {
-        // Ignore if transaction already finished.
-      }
-      await donePromise.catch(() => undefined);
-      throw error;
-    }
-
-    if (!outcome.commit) {
-      await donePromise;
-      return outcome.result;
-    }
-
-    if ('snapshot' in outcome) {
-      this.writeSnapshotToTx(tx, outcome.snapshot);
-    } else {
-      this.writeDeltaToTx(tx, outcome.delta);
-    }
-    await donePromise;
-
+  private commitCacheUpdate(
+    update:
+      | { readonly kind: 'snapshot'; readonly snapshot: AppSnapshot }
+      | { readonly kind: 'delta'; readonly base: AppSnapshot; readonly delta: RepositoryDelta },
+  ): void {
     this.cacheGeneration += 1;
     this.loadPromise = null;
     if (!this.disposed) {
-      if ('snapshot' in outcome) {
-        this.cache = {
-          groups: new Map(outcome.snapshot.groups.map((g) => [g.id, g])),
-          lists: new Map(outcome.snapshot.lists.map((l) => [l.id, l])),
-          tasks: new Map(outcome.snapshot.tasks.map((t) => [t.id, t])),
-          steps: new Map(outcome.snapshot.steps.map((s) => [s.id, s])),
-          settings: outcome.snapshot.settings,
-        };
-      } else {
-        this.cache = this.buildCacheWithDelta(current, outcome.delta);
-      }
+      this.cache =
+        update.kind === 'snapshot'
+          ? this.buildCacheFromSnapshot(update.snapshot)
+          : this.buildCacheWithDelta(update.base, update.delta);
+    }
+    this.broadcastChange();
+  }
+
+  async execute<C extends WriteCommand>(
+    command: C,
+  ): Promise<WriteExecutionResult<WriteCommandResultMap[C['type']]>> {
+    const db = await this.getDb();
+
+    const { current, outcome } = await db.transaction(
+      'rw',
+      [db.groups, db.lists, db.tasks, db.steps, db.settings],
+      async () => {
+        const snapshot = await this.readSnapshotFromDb(db);
+        const plan = executeWriteCommandInSnapshot(snapshot, command);
+        if (plan.commit) {
+          await this.writeDeltaToDb(db, plan.delta);
+        }
+        return { current: snapshot, outcome: plan };
+      },
+    );
+
+    if (!outcome.commit) {
+      return outcome.result;
     }
 
-    this.broadcastChange();
+    this.commitCacheUpdate({ kind: 'delta', base: current, delta: outcome.delta });
+    return outcome.result;
+  }
+
+  async importBackup(
+    command: ImportBackupCommand,
+  ): Promise<Result<ImportBackupExecutionValue, AppError>> {
+    const db = await this.getDb();
+
+    const outcome = await db.transaction(
+      'rw',
+      [db.groups, db.lists, db.tasks, db.steps, db.settings],
+      async () => {
+        const snapshot = await this.readSnapshotFromDb(db);
+        const plan = executeImportBackupInSnapshot(snapshot, command);
+        if (plan.commit) {
+          await this.writeSnapshotToDb(db, plan.snapshot);
+        }
+        return plan;
+      },
+    );
+
+    if (!outcome.commit) {
+      return outcome.result;
+    }
+
+    this.commitCacheUpdate({ kind: 'snapshot', snapshot: outcome.snapshot });
     return outcome.result;
   }
 }

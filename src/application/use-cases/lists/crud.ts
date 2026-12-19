@@ -1,7 +1,6 @@
 import {
-  appendPosition,
   err,
-  planListSoftDelete,
+  ok,
   validateListName,
   type List,
   type Result,
@@ -13,7 +12,7 @@ import type {
   NotificationScheduler,
   Repository,
 } from '../../ports/index.ts';
-import { cancelTaskNotifications, runAtomicResult } from '../atomic-mutation.ts';
+import { reconcileReminderEffects } from '../atomic-mutation.ts';
 
 /**
  * List CRUD use cases.
@@ -33,48 +32,14 @@ export async function createList(
     return err({ code: validName.error });
   }
 
-  const targetGroupId = input.groupId ?? null;
-
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    let siblingPositions: number[];
-
-    if (targetGroupId !== null) {
-      const parentGroup = snapshot.groups.find((g) => g.id === targetGroupId);
-      if (!parentGroup) {
-        return { ok: false, error: { code: 'NOT_FOUND' } };
-      }
-      if (parentGroup.deletedAt !== null) {
-        return { ok: false, error: { code: 'CONTAINER_DELETED' } };
-      }
-      siblingPositions = snapshot.lists
-        .filter((l) => l.deletedAt === null && l.groupId === targetGroupId)
-        .map((l) => l.position);
-    } else {
-      siblingPositions = [
-        ...snapshot.groups.filter((g) => g.deletedAt === null).map((g) => g.position),
-        ...snapshot.lists
-          .filter((l) => l.deletedAt === null && l.groupId === null)
-          .map((l) => l.position),
-      ];
-    }
-
-    const list: List = {
-      id: deps.idGenerator.nextId(),
-      groupId: targetGroupId,
-      name: validName.value,
-      position: appendPosition(siblingPositions),
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-      deletionBatchId: null,
-    };
-
-    return {
-      ok: true,
-      value: list,
-      delta: { lists: [list] },
-    };
+  const res = await deps.repository.execute({
+    type: 'list.create',
+    id: deps.idGenerator.nextId(),
+    name: validName.value,
+    groupId: input.groupId ?? null,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export async function renameList(
@@ -89,24 +54,13 @@ export async function renameList(
     return err({ code: validName.error });
   }
 
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const existing = snapshot.lists.find((l) => l.id === input.listId);
-    if (!existing || existing.deletedAt !== null) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const updated: List = {
-      ...existing,
-      name: validName.value,
-      updatedAt: now,
-    };
-
-    return {
-      ok: true,
-      value: updated,
-      delta: { lists: [updated] },
-    };
+  const res = await deps.repository.execute({
+    type: 'list.rename',
+    listId: input.listId,
+    name: validName.value,
+    nowIso: deps.clock.now(),
   });
+  return res.ok ? ok(res.value.value) : err(res.error);
 }
 
 export interface DeleteListOutcome {
@@ -123,37 +77,17 @@ export async function deleteList(
   },
   input: { readonly listId: string },
 ): Promise<Result<DeleteListOutcome, AppError>> {
-  return runAtomicResult(deps, ({ snapshot, now }) => {
-    const exists = snapshot.lists.some(
-      (l) => l.id === input.listId && l.deletedAt === null,
-    );
-    if (!exists) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    const batchId = deps.idGenerator.nextId();
-    const plan = planListSoftDelete(input.listId, snapshot, now, batchId);
-    if (!plan) {
-      return { ok: false, error: { code: 'NOT_FOUND' } };
-    }
-
-    return {
-      ok: true,
-      value: {
-        batchId,
-        affectedTaskCount: plan.affectedTaskCount,
-      },
-      delta: {
-        lists: plan.updatedLists,
-        tasks: plan.updatedTasks,
-      },
-      postCommit: async () => {
-        await cancelTaskNotifications(deps.notificationScheduler, plan.cancelledTaskIds);
-        return {
-          batchId,
-          affectedTaskCount: plan.affectedTaskCount,
-        };
-      },
-    };
+  const res = await deps.repository.execute({
+    type: 'list.delete',
+    listId: input.listId,
+    batchId: deps.idGenerator.nextId(),
+    nowIso: deps.clock.now(),
   });
+  if (!res.ok) {
+    return err(res.error);
+  }
+
+  await reconcileReminderEffects(deps.notificationScheduler, res.value.effects);
+  return ok(res.value.value);
 }
+

@@ -6,7 +6,7 @@ import {
 } from './application/index.ts';
 import {
   BrowserFileGateway,
-  IndexedDBRepository,
+  DexieRepository,
   SystemClock,
   UlidGenerator,
   WebNotificationScheduler,
@@ -18,7 +18,7 @@ import {
  * Ref: PRODUCT.md Section 10.2.
  */
 export function createAppServices(): AppServices {
-  const repository = new IndexedDBRepository();
+  const repository = new DexieRepository();
   const clock = new SystemClock();
   const idGenerator = new UlidGenerator();
   const fileGateway = new BrowserFileGateway();

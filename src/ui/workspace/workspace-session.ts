@@ -14,15 +14,15 @@ import type {
   TodayViewData,
   TrashEntry,
   UpcomingViewData,
-} from '../../application/index.ts';
-import type { Locale, ThemeMode } from '../../domain/index.ts';
-import type { AppRoute } from '../routing/use-route.ts';
+} from "../../application/index.ts";
+import type { Locale, ThemeMode } from "../../domain/index.ts";
+import type { AppRoute } from "../routing/use-route.ts";
 import type {
   FeedbackDescriptor,
   WorkspaceAnnouncement,
   WorkspaceSnackbar,
-} from './feedback.ts';
-import type { WorkspaceRouter } from './router.ts';
+} from "./feedback.ts";
+import type { WorkspaceRouter } from "./router.ts";
 
 const EMPTY_COUNTS: SidebarCounts = {
   tasks: 0,
@@ -39,6 +39,7 @@ const EMPTY_LIST_VIEW: ListViewData = {
 };
 
 export interface WorkspaceState {
+  readonly loadError: boolean;
   readonly bootstrap: BootstrapState | null;
   readonly schedulePresets: SchedulePresets | null;
   readonly sidebarTree: readonly SidebarRootNode[];
@@ -77,11 +78,14 @@ export interface WorkspaceSession {
     renameGroup(groupId: string, name: string): Promise<string | null>;
     deleteGroup(groupId: string): Promise<void>;
     reorderRootItem(
-      itemType: 'group' | 'list',
+      itemType: "group" | "list",
       itemId: string,
       targetIndex: number,
     ): Promise<void>;
-    createList(groupId: string | null, defaultName: string): Promise<string | null>;
+    createList(
+      groupId: string | null,
+      defaultName: string,
+    ): Promise<string | null>;
     renameList(listId: string, name: string): Promise<string | null>;
     deleteList(listId: string): Promise<void>;
     moveList(
@@ -106,7 +110,10 @@ export interface WorkspaceSession {
       dueDate: string | null,
       dueTime?: string | null,
     ): Promise<void>;
-    updateReminder(taskId: string, reminderAt: string | null): Promise<string | null>;
+    updateReminder(
+      taskId: string,
+      reminderAt: string | null,
+    ): Promise<string | null>;
     delete(taskId: string): Promise<void>;
     move(taskId: string, targetListId: string | null): Promise<void>;
     reorder(taskId: string, targetIndex: number): Promise<void>;
@@ -130,7 +137,10 @@ export interface WorkspaceSession {
   readonly backup: {
     exportData(): Promise<void>;
     pickImportFile(): Promise<PickTextFileResult>;
-    importData(rawJson: string, mode: 'merge' | 'replace'): Promise<AppError | null>;
+    importData(
+      rawJson: string,
+      mode: "merge" | "replace",
+    ): Promise<AppError | null>;
   };
   readonly settings: {
     changeLocale(locale: Locale): Promise<void>;
@@ -149,6 +159,7 @@ export function createWorkspaceSession({
   readonly router: WorkspaceRouter;
 }): WorkspaceSession {
   let state: WorkspaceState = {
+    loadError: false,
     bootstrap: null,
     schedulePresets: null,
     sidebarTree: [],
@@ -162,7 +173,7 @@ export function createWorkspaceSession({
     searchResults: [],
     selectedTaskDetail: null,
     selectedTaskId: null,
-    searchQuery: '',
+    searchQuery: "",
     route: router.getRoute(),
     snackbar: null,
     announcement: null,
@@ -201,7 +212,10 @@ export function createWorkspaceSession({
     }
   };
 
-  const showSnackbar = (feedback: FeedbackDescriptor, onUndo?: () => Promise<void>) => {
+  const showSnackbar = (
+    feedback: FeedbackDescriptor,
+    onUndo?: () => Promise<void>,
+  ) => {
     snackbarSeq += 1;
     setState({
       snackbar: {
@@ -226,23 +240,23 @@ export function createWorkspaceSession({
     if (outcome.detachedToRoot) {
       showSnackbar({
         key:
-          outcome.detachedKind === 'task'
-            ? 'snackbar.restoreDetachedTask'
-            : 'snackbar.restoreDetachedList',
+          outcome.detachedKind === "task"
+            ? "snackbar.restoreDetachedTask"
+            : "snackbar.restoreDetachedList",
       });
     } else {
-      showSnackbar({ key: 'snackbar.restored' });
+      showSnackbar({ key: "snackbar.restored" });
     }
   };
 
   const maybeRedirectMissingActiveList = () => {
     if (
       state.bootstrap &&
-      state.route.kind === 'list' &&
+      state.route.kind === "list" &&
       state.loadedListId === state.route.listId &&
       state.listViewData.list === null
     ) {
-      router.navigate({ kind: 'tasks' });
+      router.navigate({ kind: "tasks" });
     }
   };
 
@@ -252,14 +266,14 @@ export function createWorkspaceSession({
     seq: number,
   ): Promise<void> => {
     switch (activeRoute.kind) {
-      case 'tasks': {
+      case "tasks": {
         const data = await services.getTasksView();
         if (routeViewSeq === seq) {
           setState({ loadedListId: null, listViewData: data });
         }
         return;
       }
-      case 'list': {
+      case "list": {
         const targetListId = activeRoute.listId;
         const data = await services.getListView(targetListId);
         if (routeViewSeq === seq) {
@@ -268,28 +282,28 @@ export function createWorkspaceSession({
         }
         return;
       }
-      case 'today': {
+      case "today": {
         const data = await services.getTodayView();
         if (routeViewSeq === seq) {
           setState({ todayViewData: data });
         }
         return;
       }
-      case 'upcoming': {
+      case "upcoming": {
         const data = await services.getUpcomingView();
         if (routeViewSeq === seq) {
           setState({ upcomingViewData: data });
         }
         return;
       }
-      case 'trash': {
+      case "trash": {
         const data = await services.getTrashEntries();
         if (routeViewSeq === seq) {
           setState({ trashEntries: data });
         }
         return;
       }
-      case 'search': {
+      case "search": {
         const data =
           activeSearchQuery.trim().length > 0
             ? await services.searchTasks(activeSearchQuery)
@@ -299,7 +313,7 @@ export function createWorkspaceSession({
         }
         return;
       }
-      case 'settings':
+      case "settings":
         return;
     }
   };
@@ -316,53 +330,68 @@ export function createWorkspaceSession({
     const currentRoute = state.route;
     const shouldRefreshRoute =
       !onlyTimeSensitiveRoutes ||
-      (currentRoute.kind !== 'trash' && currentRoute.kind !== 'settings');
+      (currentRoute.kind !== "trash" && currentRoute.kind !== "settings");
     const routeSeq = shouldRefreshRoute ? ++routeViewSeq : routeViewSeq;
     const currentTaskId = state.selectedTaskId;
     const currentDetailSeq = currentTaskId !== null ? ++detailSeq : detailSeq;
 
-    const frame = await services.getWorkspaceFrame({
-      route: currentRoute,
-      searchQuery: state.searchQuery,
-      selectedTaskId: currentTaskId,
-      includeSidebarTree,
-      includeRouteView: shouldRefreshRoute,
-    });
+    let frame;
+    try {
+      frame = await services.getWorkspaceFrame({
+        route: currentRoute,
+        searchQuery: state.searchQuery,
+        selectedTaskId: currentTaskId,
+        includeSidebarTree,
+        includeRouteView: shouldRefreshRoute,
+      });
+    } catch {
+      if (!disposed && refreshSeq === globalSeq) {
+        setState({ loadError: true });
+      }
+      return;
+    }
 
     if (disposed) return;
 
     const globalPatch: Partial<WorkspaceState> =
       refreshSeq === globalSeq
         ? {
+            loadError: false,
             bootstrap: frame.bootstrap,
             schedulePresets: frame.schedulePresets,
-            ...(frame.sidebarTree !== null ? { sidebarTree: frame.sidebarTree } : {}),
+            ...(frame.sidebarTree !== null
+              ? { sidebarTree: frame.sidebarTree }
+              : {}),
             counts: frame.counts,
             missedReminders: frame.missedReminders,
           }
         : {};
 
     const routePatch: Partial<WorkspaceState> = (() => {
-      if (!shouldRefreshRoute || routeViewSeq !== routeSeq || frame.routeView === null) {
+      if (
+        !shouldRefreshRoute ||
+        routeViewSeq !== routeSeq ||
+        frame.routeView === null
+      ) {
         return {};
       }
       switch (frame.routeView.kind) {
-        case 'tasks':
+        case "tasks":
           return { loadedListId: null, listViewData: frame.routeView.data };
-        case 'list':
+        case "list":
           return {
             loadedListId: frame.routeView.listId,
             listViewData: frame.routeView.data,
           };
-        case 'today':
+        case "today":
           return { todayViewData: frame.routeView.data };
-        case 'upcoming':
+        case "upcoming":
           return { upcomingViewData: frame.routeView.data };
-        case 'trash':
+        case "trash":
           return { trashEntries: frame.routeView.data };
-        case 'search':
+        case "search":
           return { searchResults: frame.routeView.data };
-        case 'settings':
+        case "settings":
           return {};
       }
     })();
@@ -392,10 +421,18 @@ export function createWorkspaceSession({
   };
 
   const refreshAll = (): Promise<void> =>
-    executeRefresh({ includeSidebarTree: true, onlyTimeSensitiveRoutes: false });
+    executeRefresh({
+      includeSidebarTree: true,
+      onlyTimeSensitiveRoutes: false,
+    });
 
   const refreshTimeSensitive = (): Promise<void> =>
-    executeRefresh({ includeSidebarTree: false, onlyTimeSensitiveRoutes: true });
+    state.loadError
+      ? Promise.resolve()
+      : executeRefresh({
+          includeSidebarTree: false,
+          onlyTimeSensitiveRoutes: true,
+        });
 
   const clearSelectedTask = () => {
     detailSeq += 1;
@@ -419,7 +456,9 @@ export function createWorkspaceSession({
       await services.openTask(taskId);
       const [detail, nextMissed] = await Promise.all([
         services.getTaskDetail(taskId),
-        hadMissedReminder ? services.getMissedReminders() : Promise.resolve(null),
+        hadMissedReminder
+          ? services.getMissedReminders()
+          : Promise.resolve(null),
       ]);
       if (disposed) return;
 
@@ -447,8 +486,8 @@ export function createWorkspaceSession({
       const prevRoute = state.route;
       const routeChanged =
         prevRoute.kind !== nextRoute.kind ||
-        (prevRoute.kind === 'list' &&
-          nextRoute.kind === 'list' &&
+        (prevRoute.kind === "list" &&
+          nextRoute.kind === "list" &&
           prevRoute.listId !== nextRoute.listId);
       setState({ route: nextRoute });
       if (routeChanged) {
@@ -458,6 +497,7 @@ export function createWorkspaceSession({
     });
 
     const unsubRepo = services.subscribe(() => {
+      if (state.loadError) return;
       if (localMutationDepth > 0) {
         deferredExternalRefresh = true;
         return;
@@ -472,14 +512,14 @@ export function createWorkspaceSession({
 
         const currentRoute = state.route;
         if (
-          currentRoute.kind === 'trash' ||
-          currentRoute.kind === 'settings' ||
-          currentRoute.kind === 'search'
+          currentRoute.kind === "trash" ||
+          currentRoute.kind === "settings" ||
+          currentRoute.kind === "search"
         ) {
           router.navigate(
             outcome.listId !== null
-              ? { kind: 'list', listId: outcome.listId }
-              : { kind: 'tasks' },
+              ? { kind: "list", listId: outcome.listId }
+              : { kind: "tasks" },
           );
         }
         setState({ selectedTaskId: outcome.taskId });
@@ -511,7 +551,8 @@ export function createWorkspaceSession({
     },
     refreshAll,
     refreshTimeSensitive,
-    resolveLocalDateTime: (date, time) => services.resolveLocalDateTime(date, time),
+    resolveLocalDateTime: (date, time) =>
+      services.resolveLocalDateTime(date, time),
 
     navigation: {
       navigate: (next) => {
@@ -523,7 +564,7 @@ export function createWorkspaceSession({
     search: {
       setQuery: (query) => {
         setState({ searchQuery: query });
-        if (state.route.kind === 'search') {
+        if (state.route.kind === "search") {
           const seq = ++routeViewSeq;
           void fetchActiveRouteView(state.route, query, seq);
         }
@@ -554,25 +595,32 @@ export function createWorkspaceSession({
           const { affectedListCount, affectedTaskCount } = res.value;
           const feedback: FeedbackDescriptor =
             affectedListCount === 0 && affectedTaskCount === 0
-              ? { key: 'snackbar.groupDeletedEmpty' }
+              ? { key: "snackbar.groupDeletedEmpty" }
               : affectedTaskCount === 0
-                ? { key: 'snackbar.groupDeletedListsOnly', affectedListCount }
+                ? { key: "snackbar.groupDeletedListsOnly", affectedListCount }
                 : {
-                    key: 'snackbar.groupDeletedWithChildren',
+                    key: "snackbar.groupDeletedWithChildren",
                     affectedListCount,
                     affectedTaskCount,
                   };
 
           showSnackbar(feedback, () =>
             runLocalMutation(async () => {
-              await services.restoreFromTrash({ targetType: 'group', targetId: groupId });
+              await services.restoreFromTrash({
+                targetType: "group",
+                targetId: groupId,
+              });
               await refreshAll();
             }),
           );
         }),
       reorderRootItem: (itemType, itemId, targetIndex) =>
         runLocalMutation(async () => {
-          const res = await services.reorderRootItem({ itemType, itemId, targetIndex });
+          const res = await services.reorderRootItem({
+            itemType,
+            itemId,
+            targetIndex,
+          });
           if (res.ok) await refreshAll();
         }),
       createList: (groupId, defaultName) =>
@@ -593,35 +641,42 @@ export function createWorkspaceSession({
         runLocalMutation(async () => {
           const res = await services.deleteList({ listId });
           if (!res.ok) return;
-          if (state.route.kind === 'list' && state.route.listId === listId) {
+          if (state.route.kind === "list" && state.route.listId === listId) {
             clearSelectedTask();
-            router.navigate({ kind: 'tasks' });
+            router.navigate({ kind: "tasks" });
           }
           await refreshAll();
 
           const { affectedTaskCount } = res.value;
           const feedback: FeedbackDescriptor =
             affectedTaskCount === 0
-              ? { key: 'snackbar.listDeletedEmpty' }
-              : { key: 'snackbar.listDeletedWithTasks', affectedTaskCount };
+              ? { key: "snackbar.listDeletedEmpty" }
+              : { key: "snackbar.listDeletedWithTasks", affectedTaskCount };
 
           showSnackbar(feedback, () =>
             runLocalMutation(async () => {
-              await services.restoreFromTrash({ targetType: 'list', targetId: listId });
+              await services.restoreFromTrash({
+                targetType: "list",
+                targetId: listId,
+              });
               await refreshAll();
             }),
           );
         }),
       moveList: (listId, targetGroupId, targetIndex) =>
         runLocalMutation(async () => {
-          const res = await services.moveList({ listId, targetGroupId, targetIndex });
+          const res = await services.moveList({
+            listId,
+            targetGroupId,
+            targetIndex,
+          });
           if (!res.ok) return;
           await refreshAll();
           if (res.value.targetGroupName !== null || targetGroupId === null) {
             announce({
-              key: 'nav.movedTo',
+              key: "nav.movedTo",
               targetName: res.value.targetGroupName,
-              fallbackKey: 'movePicker.noGroup',
+              fallbackKey: "movePicker.noGroup",
             });
           }
         }),
@@ -634,7 +689,7 @@ export function createWorkspaceSession({
           });
           if (!res.ok) return;
           await refreshAll();
-          announce({ key: 'nav.groupedLists', name: groupName });
+          announce({ key: "nav.groupedLists", name: groupName });
         }),
     },
 
@@ -643,13 +698,13 @@ export function createWorkspaceSession({
         runLocalMutation(async () => {
           const activeRoute = state.route;
           const context =
-            activeRoute.kind === 'list'
-              ? ({ kind: 'list', listId: activeRoute.listId } as const)
-              : activeRoute.kind === 'today'
-                ? ({ kind: 'today' } as const)
-                : activeRoute.kind === 'upcoming'
-                  ? ({ kind: 'upcoming' } as const)
-                  : ({ kind: 'tasks' } as const);
+            activeRoute.kind === "list"
+              ? ({ kind: "list", listId: activeRoute.listId } as const)
+              : activeRoute.kind === "today"
+                ? ({ kind: "today" } as const)
+                : activeRoute.kind === "upcoming"
+                  ? ({ kind: "upcoming" } as const)
+                  : ({ kind: "tasks" } as const);
           const res = await services.createTask({ title, context });
           if (!res.ok) return false;
           await refreshAll();
@@ -658,7 +713,10 @@ export function createWorkspaceSession({
       select: selectTask,
       toggleComplete: (taskId, isCompleted) =>
         runLocalMutation(async () => {
-          const res = await services.toggleTaskCompletion({ taskId, isCompleted });
+          const res = await services.toggleTaskCompletion({
+            taskId,
+            isCompleted,
+          });
           if (res.ok) await refreshAll();
         }),
       updateTitle: (taskId, title) =>
@@ -700,9 +758,12 @@ export function createWorkspaceSession({
           }
           await refreshAll();
 
-          showSnackbar({ key: 'snackbar.taskDeleted' }, () =>
+          showSnackbar({ key: "snackbar.taskDeleted" }, () =>
             runLocalMutation(async () => {
-              await services.restoreFromTrash({ targetType: 'task', targetId: taskId });
+              await services.restoreFromTrash({
+                targetType: "task",
+                targetId: taskId,
+              });
               await refreshAll();
             }),
           );
@@ -714,9 +775,9 @@ export function createWorkspaceSession({
           await refreshAll();
           if (res.value.targetListName !== null || targetListId === null) {
             announce({
-              key: 'nav.movedTo',
+              key: "nav.movedTo",
               targetName: res.value.targetListName,
-              fallbackKey: 'movePicker.noList',
+              fallbackKey: "movePicker.noList",
             });
           }
         }),
@@ -759,7 +820,10 @@ export function createWorkspaceSession({
         }),
       toggleComplete: (stepId, isCompleted) =>
         runLocalMutation(async () => {
-          const res = await services.toggleStepCompletion({ stepId, isCompleted });
+          const res = await services.toggleStepCompletion({
+            stepId,
+            isCompleted,
+          });
           if (res.ok) await refreshAll();
         }),
       delete: (stepId) =>
@@ -769,7 +833,7 @@ export function createWorkspaceSession({
           const deletedStep = res.value;
           await refreshAll();
 
-          showSnackbar({ key: 'snackbar.stepDeleted' }, () =>
+          showSnackbar({ key: "snackbar.stepDeleted" }, () =>
             runLocalMutation(async () => {
               await services.restoreDeletedStep({ step: deletedStep });
               await refreshAll();
@@ -786,7 +850,7 @@ export function createWorkspaceSession({
           const res = await services.promoteStepToTask({ stepId });
           if (!res.ok) return;
           await refreshAll();
-          showSnackbar({ key: 'snackbar.promotedToTask' });
+          showSnackbar({ key: "snackbar.promotedToTask" });
         }),
     },
 
@@ -814,7 +878,7 @@ export function createWorkspaceSession({
           const res = await services.emptyTrash();
           if (!res.ok) return;
           await refreshAll();
-          showSnackbar({ key: 'snackbar.trashEmptied' });
+          showSnackbar({ key: "snackbar.trashEmptied" });
         }),
     },
 
@@ -822,11 +886,11 @@ export function createWorkspaceSession({
       exportData: async () => {
         const res = await services.exportBackup();
         if (!res.ok) {
-          showSnackbar({ key: 'snackbar.exportFailed' });
+          showSnackbar({ key: "snackbar.exportFailed" });
           return;
         }
         if (res.value !== null) {
-          showSnackbar({ key: 'snackbar.exported' });
+          showSnackbar({ key: "snackbar.exported" });
         }
       },
       pickImportFile: () => services.pickBackupFile(),
@@ -838,9 +902,9 @@ export function createWorkspaceSession({
           await refreshAll();
           showSnackbar({
             key:
-              mode === 'replace'
-                ? 'snackbar.importedReplace'
-                : 'snackbar.importedMerge',
+              mode === "replace"
+                ? "snackbar.importedReplace"
+                : "snackbar.importedMerge",
           });
           return null;
         }),

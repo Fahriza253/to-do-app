@@ -5,7 +5,10 @@
     "closeSidebar": "Close navigation",
     "back": "Back",
     "close": "Close",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "storageUnavailableTitle": "Can't access your local data",
+    "storageUnavailableBody": "Your browser denied access to this app's local database. Check this site's storage permission or open the app in a standard browser window, then retry. Don't clear site data; your tasks are stored locally.",
+    "retry": "Retry"
   },
   "nav": {
     "tasks": "Tasks",
